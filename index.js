@@ -64,6 +64,8 @@ const visits = () => mongo.db('VOLT-SITE').collection('Visits');
 // Kto już był dziś na danym profilu: skrót odwiedzającego (bez adresu IP w bazie), znika sam po 2 dniach (TTL).
 const visitsSeen = () => mongo.db('VOLT-SITE').collection('VisitsSeen');
 
+const coins = (value) => num(value) / 1000;
+
 const num = (value) => {
     if (value === null || value === undefined) return 0;
     if (typeof value === 'number') return value;
@@ -199,8 +201,8 @@ async function playerStats(nick) {
         level,
         levelXp: num(economy.Xp),
         levelNeeded: Math.floor((2 * curve.step * level + 2 * curve.first + 1) / 2),
-        coins: num(economy.Coins),
-        voltcoins: num(economy.VoltCoins),
+        coins: coins(economy.Coins),
+        voltcoins: coins(economy.VoltCoins),
         banned: account.Banned === true,
         // Klan gracza (VoltClans); pole nie występuje, gdy gracz nie jest w żadnym klanie.
         ...(clanOfPlayer ? { clan: { tag: String(clanOfPlayer.Tag).toUpperCase() } } : {}),
@@ -228,8 +230,8 @@ async function tops() {
         top(accounts(), 'PlayTime', (seconds) => seconds * 1000),
         top(players(), 'Stats.AllLose', same),
         top(players(), 'VoltEconomy.Level', same),
-        top(players(), 'VoltEconomy.Coins', same),
-        top(players(), 'VoltEconomy.VoltCoins', same),
+        top(players(), 'VoltEconomy.Coins', coins),
+        top(players(), 'VoltEconomy.VoltCoins', coins),
     ]);
     const rows = await allClans();
     const clanTop = (key) => rows.filter((clan) => clan[key] > 0)
@@ -255,8 +257,8 @@ function clanRow(doc) {
         tag,
         members: Array.isArray(doc.Members) ? doc.Members.length : 0,
         xp: num((doc.Progress || {}).Xp),
-        coins: num((doc.Bank || {}).Coins),
-        voltcoins: num((doc.Bank || {}).VoltCoins),
+        coins: coins((doc.Bank || {}).Coins),
+        voltcoins: coins((doc.Bank || {}).VoltCoins),
         created: doc.Created,
     };
 }
@@ -295,8 +297,8 @@ async function clanStats(tag) {
             role: CLAN_ROLES[m.Role] || 'Członek',
             joinedAt: iso(m.Joined),
             xp: Math.max(0, num(own.Xp)),
-            coins: Math.max(0, num(own.Coins)),
-            voltcoins: Math.max(0, num(own.VoltCoins)),
+            coins: Math.max(0, coins(own.Coins)),
+            voltcoins: Math.max(0, coins(own.VoltCoins)),
         };
     });
     // Limit członków rośnie z poziomem klanu (jak w VoltClans: max-members + members-per-level * poziom, do members-cap).
