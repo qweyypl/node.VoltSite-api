@@ -18,7 +18,9 @@
  * /content[/:key[/history[/:id]]] treści stron z panelu (opublikowane, szkice, historia wersji), opis przy contentRoute
  * GET  /panel-logs?limit=       ostatnie wpisy VOLT-LOGS.Panel (kto, kiedy, co zmienił w panelu, która wersja)
  * GET  /panel-access/:id        { keys, all } treści, które to konto Discord może edytować w panelu
- * GET  /auth/discord/authorize?redirect=&state=  { url } logowania Discord;  POST /auth/discord/login { code, redirect, site } -> { user }
+ * GET  /voltos-guild-roles      { main, development } wszystkie role obu serwerów Discord [{ id, name }] (od najwyższej), do ustawień rang VoltOS
+ * GET  /voltos-roles/:id        { main, development } ID ról tego konta Discord na serwerze głównym i development (rangi VoltOS)
+ * GET  /auth/discord/authorize?redirect=&state=&site=  { url } logowania Discord;  POST /auth/discord/login { code, redirect, site } -> { user }
  *                              (klucze aplikacji Discord tylko w .env API; konto zapisywane w VOLT-SITE.Users)
  * POST /purchases                { nick, product, amount, orderId? } -> zamówienie w VOLT-API.Orders,
  *                                które realizują wtyczki (rangi: VoltRanks, VoltCoiny: VoltEconomy)
@@ -411,14 +413,24 @@ const RECRUIT_CONFIG = 'Rekrutacje';
 const ACCESS_CACHE_MS = 30_000;
 const accessCache = new Map();
 
-/** Role członka na serwerze głównym Discord (klucze bota VoltCraft z .env VoltAPI SDK); [] gdy go tam nie ma. */
-async function memberRoles(discordId) {
-    const { Token: token, Guild: guild } = sdk.bot.discord('VoltCraft');
+/** Role członka na serwerze Discord bota (domyślnie główny, klucze z .env VoltAPI SDK); [] gdy go tam nie ma. */
+async function memberRoles(discordId, bot = 'VoltCraft') {
+    const { Token: token, Guild: guild } = sdk.bot.discord(bot);
     if (!token || !guild) return [];
     const response = await fetch(`https://discord.com/api/v10/guilds/${guild}/members/${discordId}`, { headers: { Authorization: `Bot ${token}` } });
     if (!response.ok) return [];
     const member = await response.json();
     return Array.isArray(member.roles) ? member.roles : [];
+}
+
+/** Role serwera Discord bota (bez @everyone i ról botów), od najwyższej. */
+async function guildRoles(bot) {
+    const { Token: token, Guild: guild } = sdk.bot.discord(bot);
+    if (!token || !guild) return [];
+    const response = await fetch(`https://discord.com/api/v10/guilds/${guild}/roles`, { headers: { Authorization: `Bot ${token}` } });
+    if (!response.ok) return [];
+    const roles = await response.json();
+    return roles.filter((role) => role.id !== guild && !role.managed).sort((a, b) => b.position - a.position).map((role) => ({ id: role.id, name: role.name }));
 }
 
 async function recruitAccess(discordId) {
@@ -709,12 +721,21 @@ async function panelAccess(discordId) {
 // a po powrocie z Discorda oddaje kod; API wymienia go na konto i zapisuje je w VOLT-SITE.Users (Sites: na których stronach się logował).
 // Sesję (ciasteczko) każda strona trzyma u siebie.
 const DISCORD = 'https://discord.com/api/v10';
-const AUTH_SITES = ['rekrutacje', 'panel'];
+const AUTH_SITES = ['rekrutacje', 'panel', 'voltos'];
 const discordConfigured = () => Boolean(env.DISCORD_CLIENT_ID && env.DISCORD_CLIENT_SECRET);
 const validRedirect = (value) => typeof value === 'string' && /^https?:\/\/[^\s]+\/api\/auth\/discord\/callback$/.test(value);
 
-function authorizeUrl(redirect, state) {
-    const params = new URLSearchParams({ client_id: env.DISCORD_CLIENT_ID, redirect_uri: redirect, response_type: 'code', scope: 'identify', state, prompt: 'none' });
+/** Aplikacja Discord do logowania: VoltOS loguje przez aplikację bota VoltCraft-Development (klucze z .env VoltAPI SDK), reszta przez klucze API. */
+function oauthApp(siteId) {
+    if (siteId === 'voltos') {
+        const { Client: id, Secret: secret } = sdk.bot.discord('VoltCraft-Development');
+        return { id, secret };
+    }
+    return { id: env.DISCORD_CLIENT_ID, secret: env.DISCORD_CLIENT_SECRET };
+}
+
+function authorizeUrl(redirect, state, siteId) {
+    const params = new URLSearchParams({ client_id: oauthApp(siteId).id, redirect_uri: redirect, response_type: 'code', scope: 'identify', state, prompt: 'none' });
     return `https://discord.com/oauth2/authorize?${params}`;
 }
 
@@ -723,10 +744,11 @@ async function discordLogin(body) {
     const redirect = body && body.redirect;
     const siteId = AUTH_SITES.includes(body && body.site) ? body.site : null;
     if (!code || !validRedirect(redirect) || !siteId) return { status: 400, body: { error: 'invalid' } };
+    const app = oauthApp(siteId);
     const token = await fetch(`${DISCORD}/oauth2/token`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({ client_id: env.DISCORD_CLIENT_ID, client_secret: env.DISCORD_CLIENT_SECRET, grant_type: 'authorization_code', code, redirect_uri: redirect }),
+        body: new URLSearchParams({ client_id: app.id, client_secret: app.secret, grant_type: 'authorization_code', code, redirect_uri: redirect }),
     });
     if (!token.ok) return { status: 401, body: { error: 'discord-token' } };
     const accessToken = (await token.json()).access_token;
@@ -759,7 +781,7 @@ async function authRoute(method, parts, url, request) {
         const redirect = url.searchParams.get('redirect');
         const state = url.searchParams.get('state') || '';
         if (!validRedirect(redirect) || !/^[0-9a-f]{16,64}$/.test(state)) return { status: 400, body: { error: 'invalid' } };
-        return { status: 200, body: { url: authorizeUrl(redirect, state) } };
+        return { status: 200, body: { url: authorizeUrl(redirect, state, url.searchParams.get('site')) } };
     }
     if (method === 'POST' && parts[2] === 'login') return discordLogin(await readBody(request));
     return { status: 404, body: { error: 'not-found' } };
@@ -890,6 +912,14 @@ async function route(request) {
         return { status: 200, body: rows.map((row) => ({ at: iso(row.At), by: row.By, byId: row.ById || null, key: row.Key, action: row.Action, versionId: row.VersionId || null })) };
     }
     if (method === 'GET' && parts[0] === 'panel-access' && parts.length === 2 && /^[0-9]{5,25}$/.test(parts[1])) return { status: 200, body: await panelAccess(parts[1]) };
+    if (method === 'GET' && parts[0] === 'voltos-guild-roles' && parts.length === 1) {
+        const [main, development] = await Promise.all([guildRoles('VoltCraft').catch(() => []), guildRoles('VoltCraft-Development').catch(() => [])]);
+        return { status: 200, body: { main, development } };
+    }
+    if (method === 'GET' && parts[0] === 'voltos-roles' && parts.length === 2 && /^[0-9]{5,25}$/.test(parts[1])) {
+        const [main, development] = await Promise.all([memberRoles(parts[1]).catch(() => []), memberRoles(parts[1], 'VoltCraft-Development').catch(() => [])]);
+        return { status: 200, body: { main, development } };
+    }
     if (method === 'POST' && parts[0] === 'purchases' && parts.length === 1) return purchase(await readBody(request));
     return { status: 404, body: { error: 'not-found' } };
 }
