@@ -35,7 +35,10 @@ const mongo = sdk.mongo;
 const env = readEnv(path.join(__dirname, '.env'));
 const PORT = Number(env.PORT || 3300);
 const SECRET = env.SITE_API_SECRET || '';
-const HOST = '127.0.0.1';
+// W kontenerze VoltOS: HOST=0.0.0.0 (port i tak jest wystawiony tylko na 127.0.0.1 hosta).
+const HOST = process.env.HOST || '127.0.0.1';
+// Adresy pośredników (nginx hosta), od których bierzemy X-Real-IP; w kontenerze dochodzi brama sieci Dockera (TRUSTED_PROXIES).
+const TRUSTED_PROXIES = ['127.0.0.1', '::1', '::ffff:127.0.0.1', ...String(process.env.TRUSTED_PROXIES || '').split(',').map((s) => s.trim()).filter(Boolean)];
 const NICK = /^[A-Za-z0-9_]{3,16}$/;
 const COLLATION = { locale: 'en', strength: 2 };
 const TOP_LIMIT = 10;
@@ -196,8 +199,8 @@ async function playerStats(nick) {
         rank,
         rankExpires,
         functionalRank: functional ? (functional.name || voltRanks.FunctionRank.toUpperCase()) : 'Brak',
-        wins: num(stats.AllWin),
-        losses: num(stats.AllLose),
+        wins: num(stats.AllWins),
+        losses: num(stats.AllLosses),
         xp: num(economy.TotalXp),
         // Poziom liczy serwer (VoltEconomy): levelXp to XP zebrane w tym poziomie, levelNeeded koszt następnego.
         level,
@@ -228,9 +231,9 @@ async function top(collection, field, value) {
 async function tops() {
     const same = (value) => value;
     const [wygrane, czas, przegrane, poziom, coiny, voltcoiny] = await Promise.all([
-        top(players(), 'Stats.AllWin', same),
+        top(players(), 'Stats.AllWins', same),
         top(accounts(), 'PlayTime', (seconds) => seconds * 1000),
-        top(players(), 'Stats.AllLose', same),
+        top(players(), 'Stats.AllLosses', same),
         top(players(), 'VoltEconomy.Level', same),
         top(players(), 'VoltEconomy.Coins', coins),
         top(players(), 'VoltEconomy.VoltCoins', coins),
@@ -453,7 +456,7 @@ async function recruitAccess(discordId) {
 // ---- rekrutacje: podania, otwarcie, blacklista, ustawienia graczy (VOLT-SITE) ---------------------
 //
 // VOLT-SITE.Applications  { _id: numer podania, Position, Status, Reason, CreatedAt, User: { Id, Username, Name }, Answers, History: [{ At, Status, Reason, By }] }
-// VOLT-SITE.Counters      { _id: "Applications", Seq } (kolejny numer podania)
+// VOLT-SITE.Counters      { _id: "Applications", Value } (kolejny numer podania)
 // VOLT-SITE.Config/Rekrutacje.Open  { <slug>: true/false } (ręczne otwarcie lub zamknięcie rekrutacji)
 // VOLT-SITE.Blacklist     { _id: "<id Discord>:<slug>", User, Position, Reason, At }
 // VOLT-SITE.Users         { _id: id Discord, Username, Name, Avatar, MinecraftNick, FirstLogin, LastLogin, LoginCount, Sites, LastSite, NotifyDiscord }
@@ -490,10 +493,10 @@ async function createApplication(body) {
     for (const [key, value] of Object.entries((body && body.answers) || {})) {
         if (/^[A-Za-z0-9_-]{1,40}$/.test(key) && typeof value === 'string') answers[key] = value.slice(0, 5000);
     }
-    const counter = await site('Counters').findOneAndUpdate({ _id: 'Applications' }, { $inc: { Seq: 1 } }, { upsert: true, returnDocument: 'after' });
+    const counter = await site('Counters').findOneAndUpdate({ _id: 'Applications' }, { $inc: { Value: 1 } }, { upsert: true, returnDocument: 'after' });
     const now = new Date();
     const doc = {
-        _id: counter.Seq,
+        _id: counter.Value,
         Position: body.position,
         Status: 'pending',
         Reason: '',
@@ -805,7 +808,8 @@ const BLOCK_MS = 60 * 60_000;
 const failures = new Map();
 
 function clientIp(request) {
-    const local = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(request.socket.remoteAddress);
+    const remote = String(request.socket.remoteAddress || '').replace(/^::ffff:/, '');
+    const local = TRUSTED_PROXIES.includes(remote) || TRUSTED_PROXIES.includes(request.socket.remoteAddress);
     const ip = local ? request.headers['x-real-ip'] : request.socket.remoteAddress;
     return typeof ip === 'string' && ip ? ip : null;
 }
